@@ -79,6 +79,7 @@ export const apache = ({ root, file = ".htaccess" } = {}) => ({
 export const gitHubPages = {
 	name: "GitHub Pages",
 	detect: () => process.env.GITHUB_ACTIONS === "true" && process.env.GITHUB_REPOSITORY,
-	symlinks: false,
+	// Publishes each symlink as a copy of its target (`tar --dereference` in actions/upload-pages-artifact)
+	symlinks: true,
 	redirects: false, // Can hack them with 404.html but too far reaching for Nudeps to do by default.
 };
