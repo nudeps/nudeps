@@ -1,202 +1,164 @@
 ---
 name: nudeps
-description: Use when a project has nudeps in devDependencies or dependencies, has a nudeps.js config file, or has a package.json script that runs nudeps.
+description: "Use in any project with nudeps in package.json, or with a nudeps.js, client_modules/ or importmap.js: adding, importing or removing npm packages, linking a package's CSS, fonts or images, loading the import map, configuring or deploying. nudeps copies packages into a local folder and generates an import map, with no bundler. The folder and map names are configurable."
 ---
 
 # nudeps — Bundler-Free Dependency Management
 
-Copies npm packages to a local output directory, generates an import map mapping bare specifiers to local versioned paths. No bundler, no build step. Output paths are configurable — check the nudeps config file (default `nudeps.js`, configurable via `--config`) or option defaults before assuming directory/file names.
+Read the nudeps config file (default `nudeps.js`, configurable via `--config`) and the flags on `nudeps` commands in package.json scripts before assuming directory or file names. Below, `[dir]` stands for the `dir` option (default `client_modules`) and `[map]` for the `map` option (default `importmap.js`). A package can have its own `dir` (see Conditional overrides).
 
-## Common Mistakes
+## Referencing package files
 
-| Mistake                                                                                                                                  | Fix                                                                                                                                                                                                                                                                                           |
-| ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Running `npx nudeps` after `npm install`/`npm uninstall`                                                                                 | Check package.json `scripts` for any value containing `nudeps`. If a hook runs it → don't run manually. If no hook → run `npx nudeps` explicitly                                                                                                                                              |
-| `<script type="module" src="importmap.js">`                                                                                              | Must be a classic script: `<script src="importmap.js">`. Using `type="module"` dramatically reduces browser support                                                                                                                                                                           |
-| Thinking one import map can't serve a multi-page site, or that pages at different depths need a configurable base / root-relative output | The injection script rebases addresses to absolute URLs at runtime against its own location (`document.currentScript.src`), not the page's — so one map works from every page at any depth. Just reference it at a path that resolves to the file (root-relative `/importmap.js` is simplest) |
-| Editing files under the output directory or the import map file                                                                          | These are generated artifacts owned by nudeps — changes get overwritten. Check the nudeps config or option defaults (`dir`, `map`) to know which paths are managed                                                                                                                            |
-| Importing a CJS package with `import`                                                                                                    | nudeps reports which packages are CJS in its output. For those, use `import { require } from "cjs-browser-shim"` then `const pkg = require("pkg-name")`. If `cjs` option is disabled, enable it                                                                                               |
-| Using bare specifiers in Web Workers                                                                                                     | Specifiers don't work in workers — this is a platform limitation, not a nudeps bug                                                                                                                                                                                                            |
-| Modifying the `dependencies`/`prepare` scripts in package.json                                                                           | These are npm lifecycle hooks installed by nudeps — don't edit or call them manually                                                                                                                                                                                                          |
-| Hardcoding `client_modules/` or `importmap.js` paths                                                                                     | These are configurable defaults (`dir` and `map` options). Read the project's nudeps config to determine actual paths                                                                                                                                                                         |
-| Specifier fails to resolve at runtime                                                                                                    | Ensure entry points are declared in package.json, then run `npx nudeps`. See https://nudeps.dev/troubleshooting/                                                                                                                                                                              |
-| Using an unsupported package manager                                                                                                     | Only npm is officially supported. nudeps reads `node_modules/.package-lock.json` which other package managers may not produce                                                                                                                                                                 |
+Each package lands in a **versioned** folder, `[dir]/<name>@<version>/`. That folder name changes on every update, and `package.json` ranges allow updates. So a path with a version in it works today and silently 404s after a routine `npm update`. Never write `[dir]/<name>@<version>/…` by hand, and never copy one out of `[map]`.
 
-## Lifecycle
+- **JavaScript**: import by bare specifier, `import { computePosition } from "@floating-ui/dom"`. The import map resolves it to the right version.
+- **Everything else** (CSS, fonts, images, icons, `@font-face` and `url()` in CSS, `<link>`, `<img>`): use the **unversioned alias**, `[dir]/<install name>/<path inside the package>`. The install name is the key in package.json `dependencies`. It differs from the package name only for npm aliases. nudeps creates the alias as a symlink to the versioned folder and moves it on every update:
 
-`npx nudeps install` (one-time setup) adds two npm hooks to package.json, both running `nudeps` (the bin npm puts on PATH — an `npx` wrapper there would hide npm's lifecycle variables from nudeps):
+    ```html
+    <!-- open-props is an example package. client_modules/open-props -> client_modules/open-props@1.7.23 -->
+    <link rel="stylesheet" href="/client_modules/open-props/open-props.min.css" />
+    ```
 
-- **`dependencies`** — fires after `npm install <pkg>` / `npm uninstall <pkg>`
-- **`prepare`** — fires on bare `npm install` (e.g., after cloning) and before `npm pack`/`npm publish`
+    The official demo uses this pattern: https://github.com/nudeps/nudeps-demos/tree/main/open-props
 
-For Vercel projects, `nudeps install` also adds `"build": "nudeps"` when there is no `build` script: Vercel runs `npm install`, and so these hooks, only with a build step. It detects Vercel from `vercel.json` or `.vercel/project.json` (created by `vercel link`). Otherwise, pass `--host vercel`. Other runs never add the script: they warn and name `npx nudeps install` as the fix.
+URLs start at `root` (see Deploy), not always at the folder nudeps runs in. With `root: "dist"` and `dir: "dist/client_modules"`, the URL is `/client_modules/…`.
 
-If these hooks exist, nudeps runs automatically — **do not run it manually**. If they don't exist, run `npx nudeps` explicitly after dependency changes.
+Before you write an alias path, check that the alias exists: `ls -la [dir]` shows it as `<install name> -> <name>@<version>`. Scoped packages sit one level down: `ls -la [dir]/@scope`. The alias can be missing or elsewhere:
 
-Use `npx nudeps --init` to force a full re-initialization (clears caches and regenerates everything).
+- `alias: false` turns it off, globally or for one package. Re-enable it for one package with `overrides: { "<name>": { alias: true } }`.
+- A string `alias` puts it at a custom path relative to `dir`. `"../open-props"` places it one level above `dir`.
+- With duplicates at different versions, only the top-level copy in `node_modules` gets the alias.
 
-## Setup (New Projects)
+## Adding and removing packages
 
-```bash
-npx nudeps install   # one-time: installs nudeps, adds hooks, sets type: "module", generates import map
-npm install <pkg>    # import map auto-updates via hooks (see Lifecycle above)
-```
+- **Browser packages go in `dependencies`, not `devDependencies`.** nudeps installs only production `dependencies`. A browser library in `devDependencies` gets no map entry and no warning, unless the project's own package.json `main`/`exports` entry imports it.
+- `npx nudeps install` (one-time setup) adds two npm hooks to package.json (with a `pre`/`post` prefix if the name is taken): `dependencies` (fires after `npm install <pkg>` / `npm uninstall <pkg>`) and `prepare` (fires on bare `npm install`). With these hooks, **don't run nudeps after `npm install` or `npm uninstall`**: it already ran. Don't edit or remove these hook scripts either. Run `npx nudeps` yourself only when no hook fires: after you edit the nudeps config, after you change imports in the project's code while `prune` is on, or in a project without the hooks.
+- **During `npm install <pkg>`, nudeps' warnings are hidden.** npm 11 runs the `dependencies` hook without showing its output. To see them, add `--foreground-scripts`, or check the result: a JS package's specifier appears in `[map]`, and a CSS-only package's alias appears in `[dir]`.
+- `npx nudeps --init` forces a full regeneration (clears caches).
 
-Include the import map **before any module scripts**, as a classic (non-module) script:
+## Loading the map
+
+Include the map **before any module scripts**, as a classic script:
 
 ```html
-<!-- path depends on the `map` option in nudeps config (default: importmap.js) -->
-<script src="importmap.js"></script>
+<script src="/importmap.js"></script>
 <script type="module" src="app.js"></script>
 ```
 
-Then use bare specifiers in your modules:
+- `type="module"` on the map script needs the `module: true` option. It also needs support for multiple import maps, because a module script runs deferred, so other modules may start loading before the map exists: Chrome and Edge 133+, Safari 18.4+, Firefox 162+ (MDN compat key `html.elements.script.type.importmap.multiple_import_maps`). Older browsers accept only one import map, before any module loads. Use it only if the project's browser target is at or above those versions.
+- One map serves every page of a multi-page site, at any depth. The script rebases addresses against its own URL, not the page's. A root-relative URL to `[map]` works from every page.
 
-```js
-import { someFunction } from "some-package";
-```
+## Generated files — do not edit
 
-## Config (default: `nudeps.js`, configurable via `--config`)
+`[dir]`, `[map]` and `.nudeps/` (cache) are generated. Edits to them are lost: `[map]` on the next run, a package folder on its next update or `--init`. `[dir]` and `.nudeps/` contain their own `.gitignore`. `[map]` does not, and it is safe to commit.
 
-Config file uses ES module syntax: `export default { ... }`. Unknown or invalid options throw with a pointed error (typos get a suggestion; pre-rename options name their replacement).
+## CJS packages
 
-| Option             | Default             | Description                                                                                                                                                                                          |
-| ------------------ | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dir`              | `"client_modules"`  | Output directory for copied packages. Per-package overridable                                                                                                                                        |
-| `map`              | `"importmap.js"`    | Import map injection script path                                                                                                                                                                     |
-| `root`             | Workspace root      | Directory the host serves as `/`. Set it when `dir` lives inside a build output directory (e.g. an SSG's `dist/`), so hosts that need redirects write them there with correct URLs                   |
-| `host`             | Auto-detected       | Deploy host adapter: `"netlify"`, `"vercel"`, `"amplify"`, `"cloudflare"`, `"gitHubPages"`                                                                                                           |
-| `mode`             | —                   | Active mode, tested by rules with `mode` matchers. Built-in presets: `"dev"` (symlink) and `"prod"` (no symlink + prune + terse)                                                                     |
-| `prune`            | `false`             | Subset import map to specifiers the entry points use (`require()` calls with a literal specifier included), plus `include: "force"` packages                                                         |
-| `terse`            | `false`             | Lightly minify the map script                                                                                                                                                                        |
-| `module`           | `false`             | Emit the map script for `type="module"` loading (reduces browser support)                                                                                                                            |
-| `cjs`              | `true`              | Include CJS shim for CommonJS packages. Per-package overridable                                                                                                                                      |
-| `subpaths`         | `"split"`           | `"split"` keeps every used subpath mapping explicit; `"combined"` collapses within scopes; `"both"` also collapses top-level                                                                         |
-| `symlink`          | External pkgs only  | Symlink packages into `dir` instead of copying                                                                                                                                                       |
-| `preserveSymlinks` | `false`             | Keep symlinks inside a copied package instead of resolving them                                                                                                                                      |
-| `wireLocalDeps`    | —                   | Config-only consent to add `"dependencies": "npx nudeps dependents"` to every local dep in the chain. Unset warns, `false` is silent. A package rule also covers that dep's local deps               |
-| `alias`            | `true`              | Unversioned symlink per package for stable asset URLs (CSS, images): `<link href="[dir]/open-props/style.css">`. A string is a custom path relative to the package's `dir` (may escape it: `"../x"`) |
-| `imports`          | —                   | Import map entries merged into the generated map (`{ specifier: path }`, path relative to the map file; `undefined` deletes). In a package rule, paths are package-relative                          |
-| `ignore`           | Dotfiles, lockfiles | File globs (package-relative) to skip when copying. Entries: `"glob"`, `{ ignore: glob }`, or `{ copy: glob }` (reverses earlier ignores, including the defaults). Last match wins                   |
-| `overrides`        | —                   | Conditional config rules — see below                                                                                                                                                                 |
-| `hooks`            | —                   | Lifecycle hook callbacks (`prepare-start`, `create-aliases-start`, `create-aliases-after-external`, `create-aliases-end`). See [blissful-hooks](https://github.com/LeaVerou/blissful-hooks)          |
-
-### Conditional overrides
-
-One mechanism for per-package settings, mode presets, and combinations. Dictionary form for the common case (each key is one exact name or install name):
-
-```js
-export default {
-	overrides: {
-		"open-props": { alias: "../open-props" }, // stable URL at project root
-		"canvas-confetti": { include: true }, // install beyond package.json deps (prunable)
-		vue: { include: "force" }, // install AND survive prune
-		"@netlify/blobs": { include: false }, // server-only: keep out of direct installs
-		"legacy-lib": { cjs: false },
-	},
-};
-```
-
-Array form for patterns, versions, and modes — matchers are exact strings (semver ranges for `version`), regexes, predicates, or any-of arrays; multiple matcher fields AND together; a rule with no matchers is unconditional:
-
-```js
-export default {
-	overrides: [
-		{ mode: "staging", terse: false }, // mode preset (custom modes are just rules)
-		{ installName: /^@types\//, include: false },
-		{ name: "leaflet", version: "^1", ignore: "docs/**" },
-		{ mode: "prod", name: "leaflet", symlink: false }, // package × mode
-		{ name: "vue", imports: { vue: "./dist/vue.esm-browser.prod.js" } },
-	],
-};
-```
-
-Semantics agents must know:
-
-- **Cascade**: all matching rules apply in order, later wins, merged per property. Origin order: option defaults < programmatic `defaults` < built-in mode rules < top-level config < user rules < CLI/programmatic args. Rule layers concatenate (a tool's programmatic rules compose with the config file's).
-- **`include: false` does not guarantee absence** — the package still lands in the map if code actively imports it.
-- `include: true`/`"force"` need exact-name matchers (you can't install a regex); `include: false` accepts patterns.
-- Package-matched rules may only set package-scoped options (`dir`, `symlink`, `preserveSymlinks`, `alias`, `ignore`, `imports`, `cjs`, `wireLocalDeps`, `include`); mode-only/unconditional rules may set any option except `mode`, `config`, `init` and `overrides`, which decide what runs before rules exist.
-
-Full option reference: https://nudeps.dev/config/ · Troubleshooting: https://nudeps.dev/troubleshooting/
-
-## CJS Packages
-
-nudeps automatically detects CJS packages and logs a message like:
-
-> 2 CommonJS packages detected, adding cjs-browser-shim. Use require() to import these packages: react, react-dom. Disable with --cjs=false
-
-**Don't guess whether a package is CJS** — read nudeps' output after install. If you can't see the output (truncated, CI, etc.), check whether `cjs-browser-shim` appears in the generated import map file — if it does, CJS packages were detected.
-
-If the `cjs` option is `false` and you need CJS packages, set it to `true` in the nudeps config and run `npx nudeps`.
-
-For CJS packages, use the shim pattern:
+Don't guess whether a package is CJS. If `cjs-browser-shim` appears in `[map]`, nudeps found CommonJS packages. `npx nudeps --init` names the direct dependencies among them in its log. Import those through the shim:
 
 ```js
 import { require } from "cjs-browser-shim";
 const { createElement } = require("react");
 ```
 
-A `require()` with a literal specifier is traced like an `import`, so `prune` keeps the package. A computed one (`require(name)`) can't be, so mark that package `include: "force"`.
+If the `cjs` option is `false` and you need a CJS package, set it to `true` and run `npx nudeps`.
 
-## Output
+## `prune` and `mode: "prod"`
 
-nudeps logs a summary after each run: number of import map entries, time taken, and cache hits. If packages were copied or deleted, that's logged too. Warnings about CJS packages, missing lockfiles, or local dependencies appear inline — read them before proceeding.
+`prune` (also set by `mode: "prod"`) keeps only the specifiers reachable from the project's own entry point: the `main` or `exports` field in package.json. With neither, and no root `index.js`, the pruned map is empty, with no warning. A `require()` with a literal specifier counts as an import. A computed one (`require(name)`) does not, so mark that package `include: "force"` (see Conditional overrides).
 
-## Local Dependencies
+## Deploy
 
-`npm install ../other-repo` works — nudeps symlinks local packages by default instead of copying. The local dep needs no nudeps of its own, only `"dependencies": "npx nudeps dependents"` in its `package.json` so it can notify its dependents. Every run registers each local dep in the chain (`app` → `lib` → `util`) with the package that links it. With `wireLocalDeps: true` in the app's config, nudeps also adds that hook to each of them. Unset, it warns instead of editing another repo's `package.json`, and `false` silences the warning. A dep already running `npx nudeps` is left alone. `npx nudeps dependents` also registers the dep with _its_ own local deps, so chains work without nudeps at any intermediate link. Cycles stop rather than loop.
+`[dir]` is gitignored, so the host must run `npm install` or `npm ci`, which fires the nudeps hooks.
 
-## npm Workspaces
+- `root` is the folder the host serves as `/` (default: the npm workspace root, or the project root). Redirect URLs are built from it. Set it only when the host serves a different folder: `[dir]` inside a build output (`root: "dist"`), or a project deployed as a subfolder of a larger site. nudeps.dev builds each demo with `npx nudeps --root=../..`, so their redirects land in the site's root `_redirects`. Callbacks in the `hooks` config option (nudeps lifecycle callbacks such as `create-aliases-end`, not npm scripts) read it as `this.root`. Write them as `function`, not arrows.
+- **Vercel** installs only when there is a build step. `npx nudeps install` adds `"build": "nudeps"` when it detects Vercel (`vercel.json` or `.vercel/project.json`). Otherwise run `npx nudeps install --host vercel`.
+- **Cloudflare Pages** installs only with a build command set in the project's build settings (e.g. `npx nudeps`). It ignores the package.json `build` script. It fails the whole deploy on a symlink that points outside the output directory, and local dependencies are symlinked by default. Set `symlink: false` to copy them.
+- **Netlify** does not serve symlinks. nudeps writes redirect rules for aliases to `_redirects` in `root`, so alias URLs still work if `root` is the publish directory.
+- **GitHub Pages** serves alias URLs: it publishes each symlink as a copy of its target. A deploy from a branch (no Actions build) serves nothing nudeps writes until `[dir]` and `[map]` are committed: delete `[dir]/.gitignore` first (`--init` and `npx nudeps install` recreate it), and add `.nojekyll`, or Jekyll drops files whose names start with `_`.
 
-Running nudeps inside a workspace package works: it finds the lockfile at the monorepo root (deps are hoisted there), so hoisted dependencies and sibling workspace packages both resolve — hoisted deps get copied, siblings get symlinked into the package's output dir. `npx nudeps install` in a workspace child automatically adds `dependencies` and `prepare` hooks to the workspace root that delegate to children (`npm run <hook> --if-present --workspaces`), so `npm install` at the root triggers import map generation in each child. npm rewrites the lockfile _after_ running a child's `prepare` hook and only fires `dependencies` on the root, so the root's hook is what regenerates a child's map after a dependency change: nudeps skips the too-early child run (`install`, `ci`, `uninstall`, `link` — the commands that fire the root's hook afterwards — or any run with no root lockfile to resolve against yet) and warns when the root lacks that hook, since nothing would regenerate the map then. On Netlify, workspace children write redirect rules to the **root** `_redirects` with the child directory as a path prefix — no per-child `_redirects` is created. This assumes the workspace root is the deploy root; if it isn't, set `root`.
+When a build step clears or fills the output folder (e.g. an SSG that wipes `dist/`), don't point `dir` and `map` into that folder from `nudeps.js`: the npm hooks would write into a folder the build deletes. Run nudeps from a build script after the build instead (see Programmatic API).
+
+## Config
+
+The config file uses ES module syntax: `export default { ... }`. Unknown options and invalid top-level values throw. In an `overrides` rule that names packages, values other than `include` are not checked, so a wrong value there passes silently.
+
+| Option             | Default             | Description                                                                                                                                                                                                                                                    |
+| ------------------ | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `host`             | Auto-detected       | Deploy host adapter: `"netlify"`, `"vercel"`, `"amplify"`, `"cloudflare"`, `"gitHubPages"`                                                                                                                                                                     |
+| `mode`             | —                   | Active mode, tested by override rules with `mode` matchers. Built-in: `"dev"` symlinks packages instead of copying; `"prod"` copies them, prunes, and minifies the map script                                                                                  |
+| `terse`            | `false`             | Lightly minify the map script. `mode: "prod"` turns it on                                                                                                                                                                                                      |
+| `symlink`          | Local deps only     | Symlink packages into `dir` instead of copying (see Deploy). Unrelated to aliases, which are always symlinks                                                                                                                                                   |
+| `preserveSymlinks` | `false`             | Copy symlinks inside a package as symlinks, instead of copying what they point to. Per-package overridable                                                                                                                                                     |
+| `imports`          | —                   | Import map entries merged into the generated map (`{ specifier: path }`, path relative to the map file; `undefined` deletes). In a package rule, paths are package-relative                                                                                    |
+| `ignore`           | Dotfiles, lockfiles | File globs (package-relative) to skip when copying, added to the defaults                                                                                                                                                                                      |
+| `subpaths`         | `"split"`           | How the map lists a package's subpaths: `"split"` gives each used subpath its own entry, `"combined"` merges them into one `"pkg/"` entry inside scopes, `"both"` also at the top level. Merging shrinks the map but can map paths the package does not export |
+
+Options explained elsewhere on this page: `dir` and `map` (top), `alias` (Referencing package files), `module` (Loading the map), `cjs` (CJS packages), `prune` (its own section), `root` and `hooks` (Deploy), `overrides` (Conditional overrides), `wireLocalDeps` (Local dependencies). Full reference: https://nudeps.dev/config/
+
+### Conditional overrides
+
+The `overrides` option holds rules that apply options to some packages, to some modes, or to both. Dictionary form for the common case (each key is one exact name or install name):
+
+```js
+export default {
+	overrides: {
+		"open-props": { alias: "../open-props" }, // one level above dir
+		"@vue/shared": { include: true }, // a transitive dependency the project imports directly
+		vue: { include: "force" }, // install AND survive prune
+		"@netlify/blobs": { include: false }, // server-only: keep out of direct installs
+	},
+};
+```
+
+A package in `dependencies` needs no `include: true`. Under `prune`, it needs `"force"` unless the entry point imports it.
+
+Array form for patterns, versions, and modes — matchers are exact strings (semver ranges for `version`), regexes, predicates, or any-of arrays; multiple matcher fields AND together:
+
+```js
+export default {
+	overrides: [
+		{ installName: /^@types\//, include: false },
+		{ mode: "dev", name: "leaflet", symlink: false }, // copy leaflet even in dev mode
+	],
+};
+```
+
+- **`include: false` only stops a direct install.** The package still lands in the map when another mapped package imports it, or when the project's `main`/`exports` entry does.
+- In the array form, `include: true` and `"force"` need `name` or `installName` set to exact strings, or arrays of them: nudeps must know what to install. `include: false` also accepts a regex or a predicate.
+
+## Local dependencies and workspaces
+
+- `npm install ../other-repo` works, and nudeps symlinks it. The local dep needs no nudeps of its own, only `"dependencies": "npx nudeps dependents"` in its `package.json`. With `wireLocalDeps: true`, nudeps adds that hook for you. Unset, it warns instead of editing another repo's `package.json`.
+- npm workspaces work. `npx nudeps install` in a workspace child also adds hooks to the workspace root, and the root's hook regenerates each child's map. The child's own run during `npm install` skips on purpose: the root's hook covers it.
 
 ## Programmatic API
 
-For build scripts or CI pipelines that need nudeps as a step. Accepts the same options as the config file:
+For build scripts that need nudeps as a step. Accepts the same options as the config file:
 
 ```js
 import nudeps from "nudeps";
-let { config } = await nudeps({ prune: true });
+let run = await nudeps({ prune: true }); // null when the run was skipped (workspace child, mid-install)
+let { dir, map } = run?.config ?? {};
 ```
 
-Returns the `Nudeps` instance, whose `config` holds the resolved options (`dir`, `map`, etc.) — read it instead of guessing paths. Returns `null` when the run was skipped (a workspace child, mid-install — see npm Workspaces above).
-
-Pass `defaults` to suggest values the user's own config still wins over — useful when a tool (e.g. an SSG) wants its own paths unless the project says otherwise:
-
-```js
-await nudeps({ defaults: { dir: "dist/client_modules", root: "dist" } });
-```
-
-To act between preparing and writing, use the `Nudeps` class, e.g. to write after a build of your own that fills the output directory.
+Read `config` instead of guessing paths. Pass `defaults` to suggest values the user's own config still wins over. `nudeps()` runs the whole job in one call. The `Nudeps` class splits it for tools that need more control: `prepare()` resolves the config and the map without writing, `write()` writes the files, and `info()`/`warn()`/`error()` can be overridden to redirect output. For example, a build that clears or fills the output folder can prepare, run, then write. There, set `root` to the output folder, and `dir` and `map` to paths inside it:
 
 ```js
 import { Nudeps } from "nudeps";
-let nudeps = new Nudeps({ defaults: { dir: "dist/client_modules", root: "dist" } });
-await nudeps.prepare(); // nudeps.config.dir is known here
-await build(); // may clear or fill dist/
+let nudeps = new Nudeps({
+	defaults: { dir: "dist/client_modules", map: "dist/importmap.js", root: "dist" },
+});
+await nudeps.prepare(); // resolves config and map, writes nothing outside .nudeps/
+// nudeps.config is known here
+await build(); // e.g. an SSG that clears or fills dist/
 await nudeps.write();
 ```
 
-- `prepare()` resolves the config and the import map. It writes nothing outside `.nudeps/`.
-- `write()` copies dependencies and writes the map and host files. It runs `prepare()` first if needed.
+Each instance runs once: create a new one per build in watch mode. Unlike `nudeps()`, the class never skips a mid-install run, so use it in build scripts, not npm hooks. See https://nudeps.dev/api/
 
-Each instance prepares and writes once: calling either method again returns the first call's result, even a failed one. In watch mode, create a new `Nudeps` for each build. It traces dependencies again, so it picks up changes, and the install cache keeps that fast.
+## Other pitfalls
 
-Unlike `nudeps()`, the class never skips a run, not even while npm is still installing a workspace. Use it in build scripts, not npm hooks, or skip such a run yourself: `if (!nudeps.isDeferred()) await nudeps.write();`.
-
-Every nudeps message goes through the instance's `info()`, `warn()` and `error()`. Override them on the instance or in a subclass to redirect or silence them:
-
-```js
-let nudeps = new Nudeps();
-nudeps.info = () => {}; // keep warnings and errors only
-await nudeps.write();
-```
-
-## Generated Artifacts — Do Not Edit
-
-- **Output directory** (`dir` option) — copied/symlinked packages
-- **Import map file** (`map` option) — auto-generated injection script
-- **`.nudeps/`** — cache directory
-
-The two directories contain `.gitignore` files preventing accidental commits; the import map file does not. Add top-level ignores (using actual configured `dir` and `map` values) to hide them from your IDE.
+- **Web Workers ignore the import map**, so bare specifiers fail there. This is a platform limit: don't try to fix it in nudeps.
+- **Unsupported package managers**: only npm is officially supported. nudeps reads `node_modules/.package-lock.json`, which other package managers may not produce.
+- **A specifier fails to resolve at runtime**: check that the package is in `dependencies` and that the specifier is in `[map]`, then run `npx nudeps`. See https://nudeps.dev/troubleshooting/
